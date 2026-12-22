@@ -1339,9 +1339,9 @@ cmd_branch_context() {
     truncate_diff "$diff" ""
 }
 
-# Remote that branch $1, which has no upstream, is pushed to: the branch's own
-# pushRemote or remote, then remote.pushDefault, "origin", or the only remote,
-# in the order Git itself uses. Fails when there is no obvious choice.
+# Remote that branch $1 is pushed to: the branch's own pushRemote,
+# remote.pushDefault, the branch's remote, "origin", or the only remote, in the
+# order Git itself uses. Fails when there is no obvious choice.
 default_push_remote() {
     local branch="$1" remote="" key
     for key in "branch.$branch.pushRemote" remote.pushDefault "branch.$branch.remote"; do
@@ -1364,23 +1364,43 @@ default_push_remote() {
 cmd_push() {
     [ $# -eq 0 ] || die "push takes no arguments: it pushes the current branch to its upstream."
 
-    local args=() branch remote=""
+    local args=() config=() branch remote target upstream first=false
     branch=$(git branch --show-current 2>/dev/null || true)
     [ -n "$branch" ] || die "Cannot push a detached HEAD: check out a branch first."
 
-    # A branch that was never pushed gets its upstream on the way. A branch with
-    # a configured upstream is pushed as Git would push it, even when the remote
-    # branch is gone: its configuration says where it belongs.
-    if [ -z "$(git config --get "branch.$branch.merge" 2>/dev/null || true)" ]; then
-        remote=$(default_push_remote "$branch") ||
-            die "The branch has no upstream and there is no single remote to choose. Run 'git push -u <remote> $branch' once."
-        # The full ref name: a tag with the same name would make it ambiguous.
-        args=(-u "$remote" "refs/heads/$branch")
+    # One refspec, always given, without force: a plain "git push" follows
+    # remote.*.push, remote.*.mirror and push.default, which can force the push
+    # or publish other branches. Full names: a tag could make a short one ambiguous.
+    remote=$(default_push_remote "$branch") ||
+        die "The branch has no upstream and there is no single remote to choose. Run 'git push -u <remote> $branch' once."
+    target="refs/heads/$branch"
+    upstream=$(git config --get-all "branch.$branch.merge" 2>/dev/null || true)
+    if [ -z "$upstream" ]; then
+        # A branch that was never pushed gets its upstream on the way.
+        first=true
+        args=(-u)
         log_info "No upstream yet: pushing to $remote and tracking $remote/$branch."
+    elif [ "$upstream" != "$target" ] && [ "$remote" = "$(git config --get "branch.$branch.remote" 2>/dev/null || true)" ]; then
+        # "git checkout -b topic origin/main" makes main the upstream of topic:
+        # as in Git, only push.default says that pushing there is wanted.
+        case "$(git config --get push.default 2>/dev/null || true)" in
+            upstream|tracking) target=$upstream ;;
+            current|matching) ;;
+            *)
+                upstream=${upstream#refs/heads/}
+                # "." is this repository: the upstream is a local branch.
+                [ "$remote" != . ] || die "Nothing pushed: the upstream of $branch is the local branch $upstream. Run 'git push -u <remote> $branch' once."
+                die "Nothing pushed: the upstream of $branch is $remote/$upstream, which has another name. Run 'git push -u $remote $branch' to give it a branch of its own, or 'git push $remote $branch:$upstream' to push there."
+                ;;
+        esac
+    fi
+    args+=("$remote" "refs/heads/$branch:$target")
+    if [ "$(git config --type=bool --get "remote.$remote.mirror" 2>/dev/null || true)" = true ]; then
+        config=(-c "remote.$remote.mirror=false")
     fi
 
     log_info "Pushing..."
-    if git push ${args[@]+"${args[@]}"} >&2; then
+    if git ${config[@]+"${config[@]}"} push "${args[@]}" >&2; then
         log_success "Pushed!"
         return 0
     fi
@@ -1389,18 +1409,16 @@ cmd_push() {
     # behind its remote is worth a rebase. Anything else (authentication,
     # network, a hook or a protected branch refusing the push) is a plain error.
     # --no-verify: the pre-push hook already ran (and maybe failed) above.
-    # Porcelain lines are "<flag><TAB><from>:<to><TAB><summary>". Only the
-    # current branch counts: with push.default=matching, another branch can be
-    # the one rejected.
+    # Porcelain lines are "<flag><TAB><from>:<to><TAB><summary>".
     local verdict
-    verdict=$(git push --dry-run --porcelain --no-verify ${args[@]+"${args[@]}"} 2>/dev/null || true)
+    verdict=$(git ${config[@]+"${config[@]}"} push --dry-run --porcelain --no-verify "${args[@]}" 2>/dev/null || true)
     if printf '%s\n' "$verdict" | awk -F'\t' -v src="refs/heads/$branch:" '
         $1 == "!" && index($2, src) == 1 && $3 ~ /\[rejected\] \((fetch first|non-fast-forward)\)/ { found = 1 }
         END { exit !found }'; then
         # A first push to a branch that already exists remotely set no upstream,
         # and 'rebase start' needs one. Configured directly: a single-branch or
         # shallow clone has no remote-tracking ref to point at.
-        if [ -n "$remote" ]; then
+        if [ "$first" = true ]; then
             if ! git config "branch.$branch.remote" "$remote" ||
                 ! git config "branch.$branch.merge" "refs/heads/$branch"; then
                 die "Push rejected, and the upstream $remote/$branch could not be configured."
@@ -1422,13 +1440,6 @@ cmd_push() {
         fi
         log_error "Push rejected: the remote has commits you do not have. Run 'rebase start', then 'push' again."
         exit "$EXIT_PUSH_REJECTED"
-    fi
-    # Still a failure: a hook may have refused the push, and nothing here can
-    # tell that apart from another branch being rejected. Say so when the
-    # current branch is already on the remote (push.default=matching).
-    if printf '%s\n' "$verdict" | awk -F'\t' -v src="refs/heads/$branch:" '
-            $1 == "=" && index($2, src) == 1 { found = 1 } END { exit !found }'; then
-        die "git push failed (see git's message above), although the current branch is already on the remote: another ref or a hook refused the push."
     fi
     die "git push failed (see git's message above), and not because the current branch is behind its remote: a rebase will not help."
 }

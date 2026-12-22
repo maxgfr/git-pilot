@@ -136,7 +136,8 @@ assert_eq "rebase start works in that single-branch clone" "$RC" "0"
 run "$single" push
 assert_eq "push succeeds after that rebase" "$RC" "0"
 
-# With push.default=matching, another branch being rejected is not exit 4.
+# With push.default=matching, another branch that is behind changes nothing:
+# only the current one is pushed.
 git -C "$single" checkout -q main
 git -C "$single" reset -q --hard HEAD~1 2>/dev/null || true
 git -C "$single" commit -q --allow-empty -m "feat: diverged main"
@@ -144,9 +145,8 @@ git -C "$single" checkout -q shared-topic
 git -C "$single" commit -q --allow-empty -m "feat: topic after rebase"
 git -C "$single" config push.default matching
 run "$single" push
-assert_eq "a rejection of another branch only exits 1, not 4" "$RC" "1"
-assert_contains "the message says the current branch is on the remote" "$ERR" "already on the remote"
-assert_eq "the current branch was still pushed" "$(git -C "$remote" rev-parse refs/heads/shared-topic)" "$(git -C "$single" rev-parse HEAD)"
+assert_eq "another branch that is behind does not fail the push" "$RC" "0"
+assert_eq "the current branch is pushed" "$(git -C "$remote" rev-parse refs/heads/shared-topic)" "$(git -C "$single" rev-parse HEAD)"
 
 # A failing pre-push hook runs once, not twice.
 git -C "$local_clone" commit -q --allow-empty -m "feat: hooked"
@@ -227,3 +227,89 @@ git -C "$again" config --unset core.hooksPath
 run "$again" rebase continue
 assert_eq "rebase continue then completes" "$RC" "0"
 assert_eq "with the recorded resolution" "$(sed -n 2p "$again/shared.txt")" "both"
+
+section "push names the current branch only"
+
+one_remote="$TEST_DIR/one-remote.git"
+git init -q --bare "$one_remote"
+one=$(new_repo one)
+git -C "$one" remote add origin "$one_remote"
+git -C "$one" push -q -u origin main 2>/dev/null
+git -C "$one" branch other
+git -C "$one" push -q -u origin other 2>/dev/null
+git -C "$one" push -q origin main:refs/heads/remote-only 2>/dev/null
+published=$(git -C "$one" rev-parse main)
+remote_ref() { git -C "$1" rev-parse --verify --quiet "refs/heads/$2" || echo none; }
+# A local branch with work that was not published, and a rewritten current branch.
+git -C "$one" checkout -q other
+git -C "$one" commit -q --allow-empty -m "feat: private work"
+git -C "$one" checkout -q main
+git -C "$one" commit -q --amend --allow-empty -m "chore: rewritten"
+
+git -C "$one" config remote.origin.push "+refs/heads/main:refs/heads/main"
+run "$one" push
+assert_eq "a forced refspec in remote.*.push is not used (exit 4)" "$RC" "4"
+assert_eq "the published commit stays" "$(remote_ref "$one_remote" main)" "$published"
+git -C "$one" config remote.origin.push "+refs/heads/*:refs/heads/*"
+run "$one" push
+assert_eq "nor is a forced wildcard (exit 4)" "$RC" "4"
+assert_eq "another branch is not published by it" "$(remote_ref "$one_remote" other)" "$published"
+git -C "$one" config --unset remote.origin.push
+
+git -C "$one" config remote.origin.mirror true
+run "$one" push
+assert_eq "a mirror remote is not forced either (exit 4)" "$RC" "4"
+assert_eq "a mirror remote keeps the published commit" "$(remote_ref "$one_remote" main)" "$published"
+git -C "$one" reset -q --hard "$published"
+git -C "$one" commit -q --allow-empty -m "feat: on top"
+run "$one" push
+assert_eq "push to a mirror remote succeeds" "$RC" "0"
+assert_eq "it sends the current branch" "$(remote_ref "$one_remote" main)" "$(git -C "$one" rev-parse main)"
+assert_eq "it does not send the other branches" "$(remote_ref "$one_remote" other)" "$published"
+assert_eq "it does not delete the branches that only the remote has" "$(remote_ref "$one_remote" remote-only)" "$published"
+git -C "$one" config --unset remote.origin.mirror
+
+for default in matching nothing simple upstream current; do
+    git -C "$one" config push.default "$default"
+    git -C "$one" commit -q --allow-empty -m "feat: with $default"
+    run "$one" push
+    assert_eq "push succeeds with push.default=$default" "$RC" "0"
+    assert_eq "push.default=$default sends the current branch" "$(remote_ref "$one_remote" main)" "$(git -C "$one" rev-parse main)"
+    assert_eq "push.default=$default does not publish another branch" "$(remote_ref "$one_remote" other)" "$published"
+done
+git -C "$one" config --unset push.default
+
+# "git checkout -b topic origin/main" makes main the upstream of topic: as with
+# Git's own default, the push does not land on main unless push.default says so.
+git -C "$one" checkout -q -b topic origin/main
+git -C "$one" commit -q --allow-empty -m "feat: topic"
+main_before=$(remote_ref "$one_remote" main)
+run "$one" push
+assert_eq "an upstream with another name is refused (exit 1)" "$RC" "1"
+assert_contains "the refusal names the upstream" "$ERR" "origin/main"
+assert_eq "the upstream is left alone" "$(remote_ref "$one_remote" main)" "$main_before"
+git -C "$one" config push.default current
+run "$one" push
+assert_eq "push.default=current sends it under its own name" "$(remote_ref "$one_remote" topic)" "$(git -C "$one" rev-parse topic)"
+assert_eq "and leaves the upstream alone" "$(remote_ref "$one_remote" main)" "$main_before"
+git -C "$one" config push.default upstream
+run "$one" push
+assert_eq "push.default=upstream sends it to its upstream" "$(remote_ref "$one_remote" main)" "$(git -C "$one" rev-parse topic)"
+git -C "$one" config --unset push.default
+
+git -C "$one" checkout -q -b stacked --track topic 2>/dev/null
+run "$one" push
+assert_eq "a local branch as the upstream is refused (exit 1)" "$RC" "1"
+assert_contains "the refusal says what to run" "$ERR" "git push -u <remote> stacked"
+git -C "$one" checkout -q topic
+
+# With a push remote of its own, the branch goes there, under its own name.
+one_fork="$TEST_DIR/one-fork.git"
+git init -q --bare "$one_fork"
+git -C "$one" remote add fork "$one_fork"
+git -C "$one" config branch.topic.pushRemote fork
+run "$one" push
+assert_eq "push goes to branch.*.pushRemote" "$(remote_ref "$one_fork" topic)" "$(git -C "$one" rev-parse topic)"
+assert_eq "only the current branch goes there" "$(git -C "$one_fork" for-each-ref --format='%(refname)')" "refs/heads/topic"
+assert_eq "the upstream does not change" "$(git -C "$one" rev-parse --abbrev-ref 'topic@{upstream}')" "origin/main"
+

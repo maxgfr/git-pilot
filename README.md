@@ -85,7 +85,7 @@ git-pilot <command> [options]
 | `take <ours\|theirs\|both> <file>...` | Resolve every hunk in the files with one strategy, then stage them. Binary and delete/modify conflicts take the chosen side as a whole (`ours` or `theirs` only), which deletes the file if that side deleted it. Files that are not in conflict, whose hunks are incomplete or ambiguous, or that contain marker-shaped lines of their own (an example, a fixture) are refused and left untouched |
 | `mark-resolved <file>...` | Stage the files after checking that no conflict markers remain (a lone `=======` line is reported, not refused) |
 | `rebase start\|continue\|abort` | `git pull --rebase`, continue after resolving conflicts, or abort |
-| `push` | Push the current branch; a branch that was never pushed gets its upstream on the way |
+| `push` | Push the current branch, and no other one, never by force: `remote.*.push`, `remote.*.mirror` and `push.default=matching` do not change that. A branch that was never pushed gets its upstream on the way. One whose upstream has another name (`git checkout -b topic origin/main`) is refused, unless `push.default` is `upstream` or `current` |
 | `--version`, `--help` | |
 
 Commands work from any directory of the repository. Printed paths are relative to the repository root; `take` and `mark-resolved` accept paths relative to the current directory or to the root.
