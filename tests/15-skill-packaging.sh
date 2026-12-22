@@ -23,15 +23,16 @@ done < <(grep -oE 'git-pilot\.sh [a-z-]+' "$skill_md" | awk '{print $2}' | sort 
 
 # The one model call is ai_message, behind '<type> --ai'; the skill never makes one.
 model_call='claude -p|codex exec|api\.(openai|anthropic|mistral)|generativelanguage'
-if awk '/^ai_message\(\) \{/ { skip = 1 } !skip { print } skip && /^\}/ { skip = 0 }' "$GIT_PILOT" | grep -qE "$model_call" ||
-    grep -qE "$model_call" "$skill_md"; then
-    fail "no model calls in the CLI (outside '<type> --ai') or the skill"
-else
-    pass "no model calls in the CLI (outside '<type> --ai') or the skill"
-fi
-if awk '/^ai_message\(\) \{/ { skip = 1 } skip { print } skip && /^\}/ { skip = 0 }' "$GIT_PILOT" | grep -qE "$model_call"; then
-    pass "'<type> --ai' calls the claude CLI by default"
-else
-    fail "'<type> --ai' calls the claude CLI by default"
-fi
-
+# model_calls <inside|outside> <script>: its model calls, in ai_message or out of
+# it. Everything is read: grep -q would end the pipe early, and pipefail would
+# then turn a match into "none".
+model_calls() {
+    awk -v part="$1" '/^ai_message\(\) \{/ { inside = 1 }
+        (part == "inside") == (inside == 1) { print }
+        inside && /^\}/ { inside = 0 }' "$2" | grep -E "$model_call"
+}
+assert_eq "no model calls in the CLI outside '<type> --ai'" "$(model_calls outside "$GIT_PILOT")" ""
+assert_eq "no model calls in the skill" "$(grep -E "$model_call" "$skill_md")" ""
+assert_contains "'<type> --ai' calls the claude CLI by default" "$(model_calls inside "$GIT_PILOT")" "claude -p"
+{ printf '%s\n' "claude -p hello"; cat "$GIT_PILOT"; } > "$TEST_DIR/with-model-call.sh"
+assert_eq "a model call added anywhere else would be seen" "$(model_calls outside "$TEST_DIR/with-model-call.sh")" "claude -p hello"
