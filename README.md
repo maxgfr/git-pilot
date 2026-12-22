@@ -14,7 +14,7 @@ git-pilot is an [agent skill](https://skills.sh) plus a small CLI. The agent you
 - **Convention detection**: reports commitlint, semantic-release, commitizen and commit templates, plus the share of Conventional and emoji subjects and the types and scopes already in use.
 - **Atomic commits**: the agent splits a messy working tree into coherent commits from a compact `status` overview.
 - **Pull request descriptions**: commits, bodies, the PR template and the diff against the base branch, ready for the agent to write the title and body.
-- **Staging guard**: flags staged secrets (`.env`, private keys, and tokens in well-known formats: AWS, GitHub, GitLab, Slack, Stripe, Google, npm, PyPI, Hugging Face, SendGrid, DigitalOcean, OpenAI-style keys) and large files; `commit` refuses them until you confirm. When [gitleaks](https://github.com/gitleaks/gitleaks) is installed, it scans the staged changes too and its findings are refused the same way.
+- **Staging guard**: flags staged secrets (`.env`, private keys, and tokens in well-known formats: AWS, GitHub, GitLab, Slack, Stripe, Google, npm, PyPI, Hugging Face, SendGrid, DigitalOcean, OpenAI-style keys) and large files; `commit` refuses them until you confirm. Their content is left out of what `commit-context` and `--ai` give the model. When [gitleaks](https://github.com/gitleaks/gitleaks) is installed, it scans the staged changes too and its findings are refused the same way.
 - **Conflict resolution**: rich merge and rebase context so the agent resolves each hunk while preserving the intent of both sides.
 - **Auto-rebase**: `pull --rebase` loop with stable exit codes for each conflict round.
 - **Blanket strategies**: keep ours, theirs, or both for every hunk in a file.
@@ -112,7 +112,7 @@ git-pilot commit -F msg.txt
 |---|---|
 | `0` | Success |
 | `1` | Error (not a repository, nothing staged, bad usage...) |
-| `2` | Conflict markers or unmerged files present |
+| `2` | Conflict markers or unmerged files present (also after a rebase whose autostash conflicts) |
 | `3` | Rebase stopped on conflicts: resolve them, then run `rebase continue` |
 | `4` | Push rejected because the remote has new commits: run `rebase start`, then `push`. Any other push failure exits `1` |
 | `5` | Staged files flagged as secrets or large files: unstage them or pass `--allow-flagged` |
@@ -125,7 +125,7 @@ During a rebase, "ours" is the upstream and "theirs" is your commit being replay
 | `GIT_PILOT_MAX_FILE_SIZE` | `5242880` | Staged file size (bytes) flagged as large |
 | `GIT_PILOT_GITLEAKS` | `1` | `0` skips gitleaks; otherwise it scans the staged changes whenever it is installed |
 | `GIT_PILOT_TYPES` | | Extra quick commit types, space-separated (`"wip deps"`) |
-| `GIT_PILOT_AI_CMD` | `claude -p --model haiku` | Command `<type> --ai` runs: it reads the prompt (instructions and `commit-context`) on stdin and prints the message |
+| `GIT_PILOT_AI_CMD` | `claude -p --model haiku`, without tools | Command `<type> --ai` runs: it reads the prompt (instructions and `commit-context`) on stdin and prints the message |
 | `GIT_PILOT_GITLEAKS_TIMEOUT` | `60` | Seconds gitleaks may run before it is stopped (the built-in patterns still apply) |
 
 The budget, the size and the timeout must be non-negative integers; any other value (`16k`, `5MB`) is an error. Diagnostics are colored when stderr is a terminal, unless `NO_COLOR` is set.

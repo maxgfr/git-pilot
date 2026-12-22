@@ -134,3 +134,25 @@ git -C "$quick" commit -q --allow-empty -m "security(auth): rotate keys"
 run "$quick" security --dry-run
 assert_eq "quick commit accepts a type the history uses" "$OUT" "security: add types.txt"
 
+section "commit messages and detached HEAD"
+
+exact=$(new_repo exact)
+git -C "$exact" config commit.cleanup strip
+printf '%s\n' "x" > "$exact/x.txt"
+git -C "$exact" add x.txt
+message=$'#12: keep "quotes", $HOME and `ticks`\n\n# a heading\nbody'
+run_stdin "$exact" "$message" commit -F -
+assert_eq "commit keeps lines that start with # whatever commit.cleanup says" "$(git -C "$exact" log -1 --format=%B)" "$message"
+printf '%s\n' "y" > "$exact/x.txt"
+run_env "$exact" GIT_PILOT_AI_CMD='cat >/dev/null; printf "fix: y\n\n#12\n"' fix --ai --no-push
+assert_eq "quick --ai keeps them too" "$(git -C "$exact" log -1 --format=%B)" $'fix: y\n\n#12'
+
+git -C "$exact" checkout -q --detach
+printf '%s\n' "z" > "$exact/x.txt"
+git -C "$exact" add x.txt
+head_before=$(git -C "$exact" rev-parse HEAD)
+run "$exact" commit -m "fix: z" --push
+assert_eq "commit --push on a detached HEAD exits 1" "$RC" "1"
+assert_eq "commit --push on a detached HEAD does not commit first" "$(git -C "$exact" rev-parse HEAD)" "$head_before"
+run "$exact" commit -m "fix: z"
+assert_eq "commit alone works on a detached HEAD" "$RC" "0"

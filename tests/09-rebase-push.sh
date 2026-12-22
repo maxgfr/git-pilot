@@ -179,3 +179,51 @@ assert_eq "conflicts refuses arguments" "$RC" "1"
 run "$local_clone" merge-context shared.txt
 assert_eq "merge-context refuses arguments" "$RC" "1"
 
+section "rebase with autostash and rerere"
+
+# sync_upstream <line>: a new upstream commit that changes the shared line.
+sync_upstream() {
+    git -C "$seed" pull -q --rebase origin main 2>/dev/null
+    printf '%s\n' "a" "$1" "c" > "$seed/shared.txt"
+    git -C "$seed" commit -q -am "feat: upstream $1"
+    git -C "$seed" push -q origin main 2>/dev/null
+}
+again="$TEST_DIR/again"
+git clone -q "$remote" "$again" 2>/dev/null
+git -C "$again" config rebase.autoStash true
+sync_upstream "autostash"
+printf '%s\n' "a" "uncommitted" "c" > "$again/shared.txt"
+run "$again" rebase start
+assert_eq "rebase start whose autostash conflicts exits 2" "$RC" "2"
+assert_contains "it names the conflicted file" "$ERR" "  shared.txt"
+assert_not_contains "it does not claim there are no conflicts" "$ERR" "no conflicts"
+git -C "$again" reset -q --hard
+git -C "$again" stash drop -q
+git -C "$again" config --unset rebase.autoStash
+
+git -C "$again" config rerere.enabled true
+git -C "$again" config rerere.autoUpdate true
+printf '%s\n' "a" "mine" "c" > "$again/shared.txt"
+git -C "$again" commit -q -am "feat: mine"
+mine=$(git -C "$again" rev-parse HEAD)
+sync_upstream "rerere"
+run "$again" rebase start
+printf '%s\n' "a" "both" "c" > "$again/shared.txt"
+run "$again" mark-resolved shared.txt
+run "$again" rebase continue
+assert_eq "the first resolution completes the rebase" "$RC" "0"
+git -C "$again" reset -q --hard "$mine"
+run "$again" rebase start
+assert_eq "a conflict resolved by rerere still exits 3" "$RC" "3"
+assert_contains "it says where the resolution comes from" "$ERR" "rerere"
+run "$again" conflicts
+assert_eq "it leaves nothing to resolve" "$OUT" ""
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$hooks/prepare-commit-msg"
+chmod +x "$hooks/prepare-commit-msg"
+git -C "$again" config core.hooksPath "$hooks"
+run "$again" rebase continue
+assert_eq "rebase continue refused by a hook exits 1, not 3" "$RC" "1"
+git -C "$again" config --unset core.hooksPath
+run "$again" rebase continue
+assert_eq "rebase continue then completes" "$RC" "0"
+assert_eq "with the recorded resolution" "$(sed -n 2p "$again/shared.txt")" "both"

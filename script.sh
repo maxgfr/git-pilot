@@ -813,7 +813,7 @@ staged_findings_all() {
     # must start a word: "sk-" also ends ordinary ones (mask-, risk-, task-).
     local token_patterns=(
         '(^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}'                                  # AWS access key id
-        '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'                             # PEM private key
+        '-----BEGIN ([A-Z]+ )?PRIVATE KEY( BLOCK)?-----'                    # PEM or PGP private key
         'gh[pousr]_[A-Za-z0-9]{36}'                                         # GitHub token
         'github_pat_[A-Za-z0-9_]{22}'                                       # GitHub fine-grained token
         'glpat-[A-Za-z0-9_-]{20}'                                           # GitLab personal access token
@@ -849,6 +849,29 @@ staged_findings_all() {
 # each line once.
 staged_findings() {
     staged_findings_all | awk '!seen[$0]++'
+}
+
+# Usage: omit_secret_diffs <findings>
+# Filter a diff on stdin, leaving out the content of the files that look like
+# secrets: the output is meant for a model, often a remote one.
+omit_secret_diffs() {
+    GIT_PILOT_FINDINGS="$1" awk "$AWK_HEADER_PATH"'
+        function flush_file(   i) {
+            if (secret) {
+                print held[1]
+                print "[... content omitted: this file looks like a secret, see Warnings]"
+            } else for (i = 1; i <= count; i++) print held[i]
+            count = 0; secret = 0; in_hunk = 0
+        }
+        BEGIN {
+            n = split(ENVIRON["GIT_PILOT_FINDINGS"], line, "\n")
+            for (i = 1; i <= n; i++) if (sub(/^secret-(file|content): /, "", line[i])) flagged[line[i]] = 1
+        }
+        /^diff --git / { flush_file() }
+        /^@@ / { in_hunk = 1 }
+        !in_hunk && /^\+\+\+ / && (header_path($0) in flagged) { secret = 1 }
+        { held[++count] = $0 }
+        END { flush_file() }'
 }
 
 # "secret-content: <path>" for each staged file that gitleaks flags, when it is
@@ -1042,7 +1065,7 @@ cmd_commit_context() {
     # The diff shown to the agent keeps textconv (a readable view of binary
     # formats), but a failing filter must not end the command with git's code.
     local diff
-    diff=$(git_plain diff --cached --no-color --no-ext-diff) ||
+    diff=$(git_plain diff --cached --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/) ||
         diff=$(scan_diff --cached) ||
         die "git diff --cached failed (see git's message above)."
     # A merge resolved entirely to our side stages nothing, yet still needs its commit.
@@ -1062,6 +1085,7 @@ cmd_commit_context() {
         printf '\n%s\n' "Warnings (confirm with the user before committing):"
         printf '%s\n' "$findings" | sed 's/^/  /'
         log_warn "Some staged files look like secrets or large files; 'commit' refuses them without --allow-flagged."
+        diff=$(printf '%s\n' "$diff" | omit_secret_diffs "$findings") || die "Could not filter the diff."
     fi
 
     printf '\n'
@@ -1330,6 +1354,12 @@ cmd_push() {
     die "git push failed (see git's message above), and not because the current branch is behind its remote: a rebase will not help."
 }
 
+# Commit the staged changes with message $1, kept as it is: with
+# commit.cleanup=strip, Git would drop the lines that start with "#" ("#12: ...").
+create_commit() {
+    printf '%s\n' "$1" | git commit --cleanup=whitespace -F - >&2 || die "git commit failed."
+}
+
 cmd_commit() {
     local message_file="" message="" have_message=false dry_run=false push=false allow_flagged=false
     while [ $# -gt 0 ]; do
@@ -1357,6 +1387,9 @@ cmd_commit() {
         fi
     fi
     [ -n "$(printf '%s' "$message" | tr -d '[:space:]')" ] || die "Commit message is empty."
+    if [ "$push" = true ] && [ -z "$(git branch --show-current 2>/dev/null || true)" ]; then
+        die "Cannot push a detached HEAD: check out a branch first, or commit without --push."
+    fi
 
     require_no_conflicts
     if git_plain diff --cached --quiet && [ ! -f "$(git_dir)/MERGE_HEAD" ]; then
@@ -1378,7 +1411,7 @@ cmd_commit() {
         return 0
     fi
 
-    printf '%s\n' "$message" | git commit -F - >&2 || die "git commit failed."
+    create_commit "$message"
     git rev-parse HEAD
     log_success "Committed!"
 
@@ -1484,7 +1517,8 @@ ai_message() {
             return 1
         fi
         # Unset Claude Code's session variables so it also runs from inside a session.
-        cmd='env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT claude -p --model haiku --no-session-persistence'
+        # No tools: the prompt holds a diff, whose text must not be able to run anything.
+        cmd='env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT claude -p --model haiku --no-session-persistence --tools "" --strict-mcp-config'
     fi
     context=$(cmd_commit_context 2>/dev/null) || {
         log_warn "Could not read the staged changes for the model."
@@ -1518,7 +1552,7 @@ EOF
             e = n; while (e >= s && line[e] == "") e--
             for (i = s; i <= e; i++) print line[i]
         }')
-    if ! printf '%s\n' "$reply" | head -n 1 | grep -qE "^$type(\([^)]*\))?!?: [^[:space:]]"; then
+    if ! grep -qE "^$type(\([^)]*\))?!?: [^[:space:]]" <<<"${reply%%$'\n'*}"; then
         log_warn "The AI command did not answer with a '$type: ...' subject."
         return 1
     fi
@@ -1576,7 +1610,7 @@ cmd_quick() {
 
     local message
     message=$(quick_commit_message "$type" "$ai" "$allow_flagged") || exit $?
-    printf '%s\n' "$message" | git commit -F - >&2 || die "git commit failed."
+    create_commit "$message"
     git rev-parse HEAD
     log_success "Committed: ${message%%$'\n'*}"
 
@@ -1729,12 +1763,37 @@ cmd_mark_resolved() {
     done
 }
 
+# The commit a stopped rebase is replaying, or nothing.
+rebase_head() {
+    git rev-parse --verify --quiet REBASE_HEAD 2>/dev/null || true
+}
+
+# After a rebase that ended well: rebase.autoStash puts the uncommitted changes
+# back, and Git still exits 0 when they conflict with the new commits.
+require_clean_autostash() {
+    [ -n "$(unmerged_files)" ] || return 0
+    log_error "The rebase is done, but your uncommitted changes (autostash) conflict with it:"
+    unmerged_files | sed 's/^/  /' >&2
+    log_info "Resolve them, then 'mark-resolved'. A copy is kept in 'git stash list'."
+    exit "$EXIT_CONFLICTS"
+}
+
+# Usage: rebase_failure <message> [<commit that was being replayed>]
 # After a failed rebase step: 3 when stopped on conflicts, 1 otherwise.
 rebase_failure() {
     if rebase_in_progress && [ -n "$(unmerged_files)" ]; then
         log_warn "Rebase stopped on conflicts:"
         unmerged_files | sed 's/^/  /' >&2
         log_info "Resolve them, then run 'rebase continue' (or 'rebase abort')."
+        exit "$EXIT_REBASE_STOPPED"
+    fi
+    # rerere.autoupdate stages a resolution recorded earlier: Git stops all the
+    # same, with nothing left to resolve. A second stop on the same commit has
+    # another cause (a hook, signing), which Git reported.
+    if rebase_in_progress && [ "$(git config --type=bool --get rerere.autoUpdate 2>/dev/null)" = true ] &&
+        [ "$(rebase_head)" != "${2:-}" ] && ! git_plain diff --cached --quiet; then
+        log_warn "Rebase stopped on conflicts that Git resolved from a recorded resolution (rerere)."
+        log_info "Check 'git diff --cached', then run 'rebase continue' (or 'rebase abort')."
         exit "$EXIT_REBASE_STOPPED"
     fi
     die "$1"
@@ -1748,6 +1807,7 @@ cmd_rebase() {
             rebase_in_progress && die "A rebase is already in progress. Use 'rebase continue' or 'rebase abort'."
             log_info "Pulling with rebase..."
             if git pull --rebase >&2; then
+                require_clean_autostash
                 log_success "Rebase completed — no conflicts."
                 return 0
             fi
@@ -1755,18 +1815,20 @@ cmd_rebase() {
             ;;
         continue)
             rebase_in_progress || die "No rebase in progress."
-            local remaining
+            local remaining replayed
             remaining=$(conflicted_files)
             if [ -n "$remaining" ]; then
                 log_error "Unresolved conflicts remain:"
                 printf '%s\n' "$remaining" | sed 's/^/  /' >&2
                 exit "$EXIT_REBASE_STOPPED"
             fi
+            replayed=$(rebase_head)
             if GIT_EDITOR=true git rebase --continue >&2 && ! rebase_in_progress; then
+                require_clean_autostash
                 log_success "Rebase completed."
                 return 0
             fi
-            rebase_failure "git rebase --continue failed."
+            rebase_failure "git rebase --continue failed." "$replayed"
             ;;
         abort)
             rebase_in_progress || die "No rebase in progress."

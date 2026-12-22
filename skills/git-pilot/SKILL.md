@@ -45,7 +45,8 @@ ahead, `5` staged files flagged as secrets or large files.
    - Output: branch, staged files, `Warnings` (flagged files, if any),
      `Conventions` (tooling, Conventional Commits and emoji usage, types and
      scopes used), recent commit subjects, and the staged diff (large diffs are
-     truncated; read the files if you need more).
+     truncated; read the files if you need more). The content of files that
+     look like secrets is left out: do not read them.
    - If `Warnings` is present, stop and show it to the user: suggest
      unstaging (`git restore --staged <file>`) and adding the file to
      `.gitignore`, or proceed with `commit --allow-flagged` only if they
@@ -154,8 +155,12 @@ unrelated work:
 
 1. `scripts/git-pilot.sh rebase start`.
    - Exit `0`: up to date, done.
+   - Exit `2`: the rebase is done, but the user's uncommitted changes
+     (autostash) conflict with it. Resolve them as conflicts, then stop.
    - Exit `3`: stopped on conflicts. Resolve them (see above), then run
      `scripts/git-pilot.sh rebase continue`. Repeat while it exits `3`.
+     If `conflicts` lists nothing, Git reused a recorded resolution (rerere):
+     check `git diff --cached` before continuing.
      Stop after 10 rounds and ask the user.
    - Exit `1`: report git's error (dirty tree, no upstream…). If git says the
      resolved commit is now empty, ask the user before `git rebase --skip`.

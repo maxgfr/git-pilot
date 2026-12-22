@@ -153,3 +153,25 @@ git -C "$guard" mv .env .env.production
 run "$guard" commit-context
 assert_contains "a renamed secret file is flagged under its new name" "$OUT" "secret-file: .env.production"
 
+section "secrets are not printed for the model"
+
+private=$(new_repo private)
+printf '%s\n' "PASSWORD=hunter2" > "$private/.env"
+printf '%s\n' "PASSWORD=hunter3" > "$private/q\"q.key"
+printf '%s\n' "plain content" > "$private/notes.txt"
+git -C "$private" add -A
+git -C "$private" config diff.noprefix true
+run "$private" commit-context
+assert_contains "commit-context still warns about the secret" "$OUT" "secret-file: .env"
+assert_not_contains "commit-context leaves its content out" "$OUT" "hunter2"
+assert_not_contains "also under a quoted name" "$OUT" "hunter3"
+assert_contains "commit-context says so" "$OUT" "content omitted: this file looks like a secret"
+assert_contains "commit-context keeps the other files" "$OUT" "+plain content"
+run_env "$private" GIT_PILOT_AI_CMD='if grep -q hunter; then echo "fix: leaked"; else echo "fix: safe"; fi' fix --ai --allow-flagged --dry-run
+assert_eq "quick --ai --allow-flagged does not send it either" "$OUT" "fix: safe"
+
+pgp=$(new_repo pgp)
+printf -- '-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nabc\n' > "$pgp/export.asc"
+git -C "$pgp" add export.asc
+run "$pgp" commit -m "docs: key"
+assert_eq "an exported PGP private key is refused (exit 5)" "$RC" "5"
