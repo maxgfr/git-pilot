@@ -156,3 +156,43 @@ assert_eq "commit --push on a detached HEAD exits 1" "$RC" "1"
 assert_eq "commit --push on a detached HEAD does not commit first" "$(git -C "$exact" rev-parse HEAD)" "$head_before"
 run "$exact" commit -m "fix: z"
 assert_eq "commit alone works on a detached HEAD" "$RC" "0"
+
+section "quick dry run writes nothing"
+
+# The name needs quoting in GIT_ALTERNATE_OBJECT_DIRECTORIES.
+dry=$(new_repo 'dry:"run')
+printf '%s\n' "PASSWORD=not-stored" > "$dry/.env"
+printf '%s\n' "kept" > "$dry/kept.txt"
+git -C "$dry" add kept.txt
+git -C "$dry" commit -q -m "feat: kept"
+secret_blob=$(git -C "$dry" hash-object .env)
+objects() { (cd "$dry/.git" && find . -type f | sort); }
+objects_before=$(objects)
+run "$dry" fix --dry-run
+assert_eq "a dry run refuses the secret file (exit 5)" "$RC" "5"
+assert_eq "it does not store the file" "$(git -C "$dry" cat-file -t "$secret_blob" 2>/dev/null || echo missing)" "missing"
+printf '%s\n' "changed" > "$dry/kept.txt"
+rm "$dry/.env"
+run_env "$dry" GIT_PILOT_AI_CMD='d=$(cat); case "$d" in *-kept*+changed*) echo "fix: saw both" ;; esac' fix --ai --dry-run
+assert_eq "it still compares with the stored files" "$OUT" "fix: saw both"
+assert_eq "no dry run leaves a file in the Git directory" "$(objects)" "$objects_before"
+assert_eq "nor in the temporary directory" "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'git-pilot-dry.*' -newer "$dry/kept.txt" | wc -l | xargs)" "0"
+
+section "conflict markers in a new file"
+
+fresh=$(new_repo fresh-markers)
+printf '%s\n' "<<<<<<< HEAD" "ours" "=======" "theirs" ">>>>>>> other" > "$fresh/new.txt"
+run "$fresh" fix --dry-run
+assert_eq "a quick dry run sees them (exit 2)" "$RC" "2"
+run "$fresh" commit-context -a
+assert_eq "commit-context -a sees them (exit 2)" "$RC" "2"
+assert_not_contains "and prints no context" "$OUT" "Diff:"
+git -C "$fresh" reset -q
+run "$fresh" fix --no-push
+assert_eq "a quick commit refuses them (exit 2)" "$RC" "2"
+assert_contains "it names the file" "$ERR" "  new.txt"
+assert_eq "nothing is committed" "$(git -C "$fresh" log -1 --format=%s)" "chore: initialize fixture"
+printf '%s\n' "ours and theirs" > "$fresh/new.txt"
+run "$fresh" mark-resolved new.txt
+run "$fresh" fix --no-push
+assert_eq "it goes on once they are resolved" "$(git -C "$fresh" log -1 --format=%s)" "fix: add new.txt"

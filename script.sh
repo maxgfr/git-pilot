@@ -1151,6 +1151,8 @@ cmd_commit_context() {
     if [ "$auto_stage" = true ]; then
         git add -A || die "git add failed."
         log_info "Staged all changes."
+        # Again: only now does the diff show what the new files hold.
+        require_no_conflicts
     fi
 
     # The diff shown to the agent keeps textconv (a readable view of binary
@@ -1736,22 +1738,32 @@ cmd_quick() {
 
     if git_plain diff --cached --quiet; then
         if [ "$dry_run" = true ]; then
-            # Preview what 'git add -A' would stage, without touching the index.
-            local index rc=0
-            index=$(mktemp "${TMPDIR:-/tmp}/git-pilot-index.XXXXXX") || die "Could not create a temporary index."
-            # No index yet (nothing ever staged): git add creates one.
-            cp "$(git rev-parse --git-path index)" "$index" 2>/dev/null || rm -f "$index"
+            # Preview what 'git add -A' would stage, without touching the index
+            # or storing any content: a secret must not stay in the repository.
+            local scratch rc=0
+            scratch=$(mktemp -d "${TMPDIR:-/tmp}/git-pilot-dry.XXXXXX") || die "Could not create a temporary directory."
             (
-                export GIT_INDEX_FILE="$index"
+                trap 'rm -rf "$scratch"' EXIT
+                # No index yet (nothing ever staged): git add creates one.
+                cp "$(git rev-parse --git-path index)" "$scratch/index" 2>/dev/null || rm -f "$scratch/index"
+                objects=$(cd "$(git rev-parse --git-path objects)" && pwd -P) || die "Could not find the object directory."
+                mkdir "$scratch/objects" || die "Could not create a temporary directory."
+                # Git reads the stored objects from there; quoted, as a path may hold a ":".
+                objects=${objects//\\/\\\\}
+                objects=\"${objects//\"/\\\"}\"
+                export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}"
+                export GIT_OBJECT_DIRECTORY="$scratch/objects" GIT_INDEX_FILE="$scratch/index"
                 git add -A || die "git add failed."
+                require_no_conflicts
                 cmd_quick_preview "$type" "$ai" "$allow_flagged"
             ) || rc=$?
-            rm -f "$index"
             return "$rc"
         fi
         git add -A || die "git add failed."
         git_plain diff --cached --quiet && die "Nothing to commit: the working tree is clean."
         log_info "Staged all changes."
+        # Again: only now does the diff show what the new files hold.
+        require_no_conflicts
     else
         log_info "Committing the staged changes only."
     fi
