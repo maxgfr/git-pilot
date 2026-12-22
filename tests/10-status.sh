@@ -64,3 +64,11 @@ assert_contains "status lists a nested repository without a size" "$OUT" "  - ve
 assert_contains "status lists a dangling link without a size" "$OUT" "  - dangling"
 assert_contains "status still sizes regular files around them" "$OUT" "  4 untracked.txt"
 
+section "status keeps white space in names"
+
+blank=$(new_repo status-blank)
+printf '%s\n' "x" > "$blank/trailing "
+printf '%s\n' "x" > "$blank/ leading"
+run "$blank" status
+assert_contains "a trailing space is kept" "$OUT"$'\n' $'  2 trailing \n'
+assert_contains "a leading space is kept" "$OUT" $'  2  leading'

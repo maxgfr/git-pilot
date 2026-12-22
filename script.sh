@@ -315,7 +315,7 @@ conflicted_files() {
     local unmerged leftover
     unmerged=$(unmerged_files)
     leftover=$(leftover_marker_files) || die "Could not scan the changes for conflict markers."
-    printf '%s\n%s\n' "$unmerged" "$leftover" | awk 'NF && !seen[$0]++'
+    printf '%s\n%s\n' "$unmerged" "$leftover" | awk '$0 != "" && !seen[$0]++'
 }
 
 is_unmerged() {
@@ -731,9 +731,11 @@ path_known() {
     [ -e "$1" ] || [ -L "$1" ] || [ -n "$(git_path ls-files -- "$1" 2>/dev/null)" ]
 }
 
-# Paths are printed relative to the repository root but typed relative to the
-# current directory. Accept both, and the quoted form Git prints for unusual
-# names ("a\"b.txt"). When both readings name a file, the one in conflict wins.
+# Set RESOLVED to the path that argument $1 names. Paths are printed relative to
+# the repository root but typed relative to the current directory. Accept both,
+# and the quoted form Git prints for unusual names ("a\"b.txt"). When both
+# readings name a file, the one in conflict wins. Not printed: a command
+# substitution would drop the newlines that end a name.
 resolve_path() {
     local path="$1" root
     case "$path" in
@@ -741,25 +743,23 @@ resolve_path() {
             path=${path#\"}
             path=${path%\"}
             path=${path//\\\"/\"}
-            path=$(printf '%b' "$path")
+            printf -v path '%b' "$path"
             ;;
     esac
+    RESOLVED=$path
     case "$path" in
-        /*) printf '%s\n' "$path"; return 0 ;;
+        /*) return 0 ;;
     esac
     root=$(repo_root)
     if path_known "$path"; then
         if [ "$root/$path" -ef "$path" ] || ! path_known "$root/$path" ||
             is_unmerged "$path" || ! is_unmerged "$root/$path"; then
-            printf '%s\n' "$path"
             return 0
         fi
     fi
     if path_known "$root/$path"; then
-        printf '%s\n' "$root/$path"
-        return 0
+        RESOLVED=$root/$path
     fi
-    printf '%s\n' "$path"
 }
 
 # ==============================================================================
@@ -1219,7 +1219,11 @@ diff_summary() {
 file_sizes() {
     local root="$1" size path
     shift
-    { wc -c "$@" 2>/dev/null || true; } | while read -r size path; do
+    { wc -c "$@" 2>/dev/null || true; } | while IFS= read -r path; do
+        # "<padding><bytes> <path>": read would drop the spaces that end a path.
+        path=${path#"${path%%[0-9]*}"}
+        size=${path%% *}
+        path=${path#* }
         [ "$path" = total ] || printf '  %s %s\n' "$size" "${path#"$root"/}"
     done
 }
@@ -1840,7 +1844,8 @@ cmd_take() {
     local args=("$@") files=() whole=() arg file i leftover="" name
     local by_hand="resolve it by hand, then run mark-resolved"
     for arg in "$@"; do
-        file=$(resolve_path "$arg")
+        resolve_path "$arg"
+        file=$RESOLVED
         # A symbolic link in conflict is resolved as a whole, wherever it points.
         if [ -d "$file" ] && [ ! -L "$file" ]; then
             die "take resolves files, not directories: $arg"
@@ -1860,7 +1865,7 @@ cmd_take() {
             [ "$(count_hunks "$file")" -gt 0 ] ||
                 die "The conflict markers in $arg are incomplete or ambiguous: $by_hand."
             # The raw path (not Git's quoted form) to read the committed versions.
-            name=$(git_path ls-files -z --full-name -- "$file" | tr -d '\000')
+            IFS= read -r -d '' name < <(git_path ls-files -z --full-name -- "$file") || true
             ! committed_versions_may_have_markers "$name" ||
                 die "$arg may have marker-shaped lines of its own (an example or a fixture), or a version that cannot be checked: $by_hand."
             whole+=(false)
@@ -1902,7 +1907,8 @@ cmd_mark_resolved() {
     [ $# -gt 0 ] || die "Usage: mark-resolved <file>..."
     local args=("$@") files=() arg file i failed=false
     for arg in "$@"; do
-        file=$(resolve_path "$arg")
+        resolve_path "$arg"
+        file=$RESOLVED
         # A directory would be staged whole, without its files being checked.
         # A symbolic link is staged as a link, wherever it points.
         if [ -d "$file" ] && [ ! -L "$file" ]; then

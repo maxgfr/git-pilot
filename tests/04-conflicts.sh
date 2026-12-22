@@ -531,3 +531,28 @@ run_env "$l1" LC_ALL=en_US.UTF-8 commit -m "feat: more"
 assert_eq "markers next to Latin-1 content still block the commit (exit 2)" "$RC" "2"
 assert_contains "the blocked commit names the file with markers" "$ERR" "left.txt"
 
+section "names that differ by white space"
+
+spaced=$(new_repo spaced)
+newline_name="x"$'\n'
+for f in x "$newline_name" " "; do printf '%s\n' "base" > "$spaced/$f"; done
+git -C "$spaced" add -A
+git -C "$spaced" commit -q -m "feat: base"
+git -C "$spaced" checkout -q -b other
+for f in x "$newline_name" " "; do printf '%s\n' "theirs" > "$spaced/$f"; done
+git -C "$spaced" commit -q -am "feat: theirs"
+git -C "$spaced" checkout -q main
+for f in x "$newline_name" " "; do printf '%s\n' "ours" > "$spaced/$f"; done
+git -C "$spaced" commit -q -am "feat: ours"
+git -C "$spaced" merge -q other >/dev/null 2>&1
+run "$spaced" conflicts
+assert_eq "conflicts lists each of them" "$OUT" $' \nx\n"x\\n"'
+run "$spaced" take theirs '"x\n"'
+assert_eq "take accepts the name as printed" "$RC" "0"
+assert_eq "take resolves the named file" "$(cat "$spaced/$newline_name")" "theirs"
+run "$spaced" conflicts
+assert_eq "take leaves the other ones in conflict" "$OUT" $' \nx'
+printf '%s\n' "both" > "$spaced/$newline_name"
+printf '%s\n' "both" > "$spaced/x"
+run "$spaced" mark-resolved '"x\n"'
+assert_eq "mark-resolved stages the named file only" "$(git -C "$spaced" ls-files -u -- x | wc -l | xargs)" "3"
