@@ -1959,9 +1959,13 @@ rebase_failure() {
     fi
     # rerere.autoupdate stages a resolution recorded earlier: Git stops all the
     # same, with nothing left to resolve. A second stop on the same commit has
-    # another cause (a hook, signing), which Git reported.
+    # another cause (a hook, signing), which Git reported. A resolution that
+    # keeps our side stages nothing: the index then remembers the conflict, and
+    # Git left the message of the commit (it does not when it could not start).
     if rebase_in_progress && [ "$(git config --type=bool --get rerere.autoUpdate 2>/dev/null)" = true ] &&
-        [ "$(rebase_head)" != "${2:-}" ] && ! git_plain diff --cached --quiet; then
+        [ "$(rebase_head)" != "${2:-}" ] &&
+        { ! git_plain diff --cached --quiet ||
+            { [ -f "$(git_dir)/MERGE_MSG" ] && [ -n "$(git ls-files --resolve-undo ':/')" ]; }; }; then
         log_warn "Rebase stopped on conflicts that Git resolved from a recorded resolution (rerere)."
         log_info "Check 'git diff --cached', then run 'rebase continue' (or 'rebase abort')."
         exit "$EXIT_REBASE_STOPPED"

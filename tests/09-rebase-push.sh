@@ -313,3 +313,50 @@ assert_eq "push goes to branch.*.pushRemote" "$(remote_ref "$one_fork" topic)" "
 assert_eq "only the current branch goes there" "$(git -C "$one_fork" for-each-ref --format='%(refname)')" "refs/heads/topic"
 assert_eq "the upstream does not change" "$(git -C "$one" rev-parse --abbrev-ref 'topic@{upstream}')" "origin/main"
 
+section "rebase stopped with nothing left to commit"
+
+# The recorded resolution is our side as it is: nothing is staged after it.
+ours_up=$(new_repo rerere-ours)
+printf '%s\n' "a" "b" "c" > "$ours_up/f.txt"
+git -C "$ours_up" add f.txt
+git -C "$ours_up" commit -q -m "feat: base"
+ours="$TEST_DIR/rerere-ours-clone"
+git clone -q "$ours_up" "$ours" 2>/dev/null
+git -C "$ours" config rerere.enabled true
+git -C "$ours" config rerere.autoUpdate true
+printf '%s\n' "a" "up" "c" > "$ours_up/f.txt"
+printf '%s\n' "new" > "$ours_up/later.txt"
+git -C "$ours_up" add -A
+git -C "$ours_up" commit -q -m "feat: up"
+printf '%s\n' "a" "mine" "c" > "$ours/f.txt"
+git -C "$ours" commit -q -am "feat: mine"
+mine=$(git -C "$ours" rev-parse HEAD)
+run "$ours" rebase start
+run "$ours" take ours f.txt
+git -C "$ours" rerere
+run "$ours" rebase continue
+assert_eq "keeping our side completes the rebase" "$RC" "0"
+git -C "$ours" reset -q --hard "$mine"
+run "$ours" rebase start
+assert_eq "a recorded resolution that keeps our side still exits 3" "$RC" "3"
+assert_contains "it says where the resolution comes from" "$ERR" "rerere"
+run "$ours" rebase continue
+assert_eq "rebase continue then completes" "$RC" "0"
+
+# A step that Git could not start, right after a resolved one, is an error.
+git -C "$ours" reset -q --hard "$mine"
+rm -rf "$ours/.git/rr-cache"
+git -C "$ours" rm -q --cached f.txt
+git -C "$ours" reset -q
+printf '%s\n' "mine" > "$ours/blocked.txt"
+git -C "$ours" add blocked.txt
+git -C "$ours" commit -q -m "feat: blocked"
+run "$ours" rebase start
+assert_eq "the first commit stops on its conflict" "$RC" "3"
+printf '%s\n' "a" "both" "c" > "$ours/f.txt"
+run "$ours" mark-resolved f.txt
+printf '%s\n' "untracked" > "$ours/blocked.txt"
+run "$ours" rebase continue
+assert_eq "a commit that an untracked file blocks exits 1, not 3" "$RC" "1"
+rm "$ours/blocked.txt"
+run "$ours" rebase abort
