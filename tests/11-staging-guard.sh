@@ -256,3 +256,69 @@ if command -v gitleaks >/dev/null 2>&1; then
     assert_contains "with the reason" "$OUT" "[... content omitted: a removed line looks like a secret]"
     assert_contains "and the other files stay" "$OUT" "+plain new"
 fi
+
+section "secrets in a file that changed type"
+
+typed=$(new_repo type-change)
+ln -s elsewhere "$typed/.env"
+ln -s elsewhere "$typed/conf.txt"
+ln -s elsewhere "$typed/big.bin"
+git -C "$typed" add -A
+git -C "$typed" commit -q -m "chore: links"
+rm "$typed/.env" "$typed/conf.txt" "$typed/big.bin"
+printf '%s\n' "PASSWORD=only-a-test" > "$typed/.env"
+printf 'aws_key = "AKIA%s"\n' "ABCDEFGHIJKLMNOP" > "$typed/conf.txt"
+head -c 2048 /dev/zero > "$typed/big.bin"
+git -C "$typed" add -A
+run_env "$typed" GIT_PILOT_MAX_FILE_SIZE=1024 fix --no-push
+assert_eq "a link replaced by a secret file is refused (exit 5)" "$RC" "5"
+assert_contains "the secret file is named" "$ERR" "secret-file: .env"
+assert_contains "and so is the one with a token" "$ERR" "secret-content: conf.txt"
+assert_contains "and the large one" "$ERR" "large-file: big.bin (2048 bytes)"
+assert_eq "nothing is committed" "$(git -C "$typed" log -1 --format=%s)" "chore: links"
+
+section "secrets at the start of a line and under unusual names"
+
+# The first character of a diff line is not part of the text: "-sk-..." is a
+# removed "sk-...", not a word that ends in "-sk-".
+bare=$(new_repo bare-token)
+sk="sk""-00000000000000000000000000000000"
+printf '%s\n' "$sk" > "$bare/token.txt"
+printf '%s\n' "$sk" "old" > "$bare/unchanged.txt"
+git -C "$bare" add -A
+git -C "$bare" commit -q -m "chore: tokens" --no-verify
+git -C "$bare" switch -q -c cleanup
+git -C "$bare" rm -q token.txt
+printf '%s\n' "$sk" "new" > "$bare/unchanged.txt"
+git -C "$bare" add -A
+run "$bare" commit-context
+assert_eq "commit-context succeeds" "$RC" "0"
+assert_not_contains "commit-context leaves out a token alone on its line" "$OUT" "$sk"
+assert_contains "it says why for the removed one" "$OUT" "[... content omitted: a removed line looks like a secret]"
+assert_contains "it says why for the unchanged one" "$OUT" "[... content omitted: an unchanged line looks like a secret]"
+run_env "$bare" GIT_PILOT_AI_CMD='if grep -q "sk""-000"; then echo "fix: leaked"; else echo "fix: safe"; fi' fix --ai --dry-run
+assert_eq "--ai does not send it" "$OUT" "fix: safe"
+git -C "$bare" commit -q -m "fix: remove token" --no-verify
+run "$bare" branch-context
+assert_not_contains "branch-context leaves it out too" "$OUT" "$sk"
+
+# Names that Git prints quoted, with a quote, a newline or a backslash inside.
+odd=$(new_repo odd-secret-names)
+printf '%s\n' "PASSWORD=quoted-value" > "$odd/.env.\"local\""
+printf '%s\n' "PASSWORD=newline-value" > "$odd/.env.a"$'\n'"b"
+printf '%s\n' "PASSWORD=slash-value" > "$odd/.env.a\\b"
+mkdir -p "$odd/di\"r"
+printf '%s\n' "PASSWORD=nested-value" > "$odd/di\"r/.env"
+printf '%s\n' "ordinary" > "$odd/not\".env"
+git -C "$odd" add -A
+for context in commit-context branch-context; do
+    if [ "$context" = branch-context ]; then
+        git -C "$odd" switch -q -c topic
+        git -C "$odd" commit -q -m "chore: odd names" --no-verify
+    fi
+    run "$odd" "$context"
+    for value in quoted newline slash nested; do
+        assert_not_contains "$context leaves out the $value secret" "$OUT" "$value-value"
+    done
+    assert_contains "$context keeps a file only named after one" "$OUT" "+ordinary"
+done

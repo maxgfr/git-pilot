@@ -802,7 +802,7 @@ staged_findings_all() {
     # one "git cat-file": two processes in all instead of two per file. The
     # listing goes through a file so that a failing git is noticed.
     raw=$(mktemp)
-    if ! git_plain diff --cached --raw -z --no-abbrev --no-renames --diff-filter=ACM > "$raw"; then
+    if ! git_plain diff --cached --raw -z --no-abbrev --no-renames --diff-filter=ACMT > "$raw"; then
         rm -f "$raw"
         return 1
     fi
@@ -836,7 +836,7 @@ staged_findings_all() {
     # File headers only count outside hunks (an added "++ x" line reads "+++ x").
     # Streamed: with pipefail, a failing git diff still fails the pipeline.
     # Without NUL bytes, which would make GNU grep print nothing at all.
-    scan_diff --cached --diff-filter=ACMR | tr -d '\000' |
+    scan_diff --cached --diff-filter=ACMRT | tr -d '\000' |
         awk "$AWK_HEADER_PATH"'
              /^diff --git / { in_hunk = 0; next }
              /^@@ / { in_hunk = 1; next }
@@ -859,11 +859,25 @@ staged_findings() {
 # shellcheck disable=SC2016  # $0 is awk's
 AWK_SECRET_NAME="$AWK_HEADER_PATH
 BEGIN { secret_name = \"${SECRET_NAME//\\/\\\\}\"; example_name = \"${EXAMPLE_NAME//\\/\\\\}\" }"'
+# The bytes of a path that Git may have printed quoted.
+function git_unquote(p,   out, i, c, n) {
+    if (substr(p, 1, 1) != "\"") return p
+    out = ""
+    for (i = 2; i < length(p); i++) {
+        c = substr(p, i, 1)
+        if (c != "\\") { out = out c; continue }
+        c = substr(p, ++i, 1)
+        if (c ~ /[0-7]/) { out = out sprintf("%c", c * 64 + substr(p, i + 1, 1) * 8 + substr(p, i + 2, 1)); i += 2 }
+        else if (n = index("abtnvfr", c)) out = out substr("\a\b\t\n\v\f\r", n, 1)
+        else out = out c
+    }
+    return out
+}
 function check_names(   path, base) {
     if (/^(---|\+\+\+) /) { path = $0; sub(/^--- "a\//, "--- \"b/", path); path = header_path(path) }
     else if (/^rename from /) path = substr($0, 13)
     else return
-    base = path; sub(/"$/, "", base); sub(/^.*[\/"]/, "", base)
+    base = git_unquote(path); sub(/^.*\//, "", base)
     if (base ~ secret_name && base !~ example_name) named = path
 }'
 
@@ -880,7 +894,8 @@ omit_secret_diffs() {
         printf '%s\n' "$diff" |
             awk '/^diff --git / { in_hunk = 0 }
                  /^@@ / { in_hunk = 1 }
-                 in_hunk { print NR "\t" $0 }' |
+                 # Without the sign of the line: "-sk-..." is not a word in "-sk-".
+                 in_hunk { print NR "\t" substr($0, 2) }' |
             { grep -E -e "$TOKEN_PATTERN" || true; } | cut -f1 || exit 1
         # Lines of a secret file that show up in another one: a rename that
         # changed too much for Git to see it. Short lines say nothing.
@@ -1266,6 +1281,53 @@ cmd_status() {
     fi
 }
 
+# Usage: print_template <path from the root>
+# Print a pull request template of the branch. Its text is meant for a model: a
+# link is followed to a tracked file only, never out of the repository nor to a
+# file it ignores, and a secret is left out as it is from the diff.
+print_template() {
+    local root path dir part parts linked=false target text why=""
+    root=$(cd -P "$(repo_root)" && pwd -P)
+    path=$root
+    IFS=/ read -r -a parts <<<"$1"
+    for part in "${parts[@]}"; do
+        path=$path/$part
+        [ ! -L "$path" ] || linked=true
+    done
+    if [ "$linked" = true ]; then
+        # No "readlink -f" on older macOS. The caller saw a file: no endless loop.
+        while :; do
+            dir=$(cd -P "$(dirname "$path")" && pwd -P)
+            path=$dir/${path##*/}
+            [ -L "$path" ] || break
+            target=$(readlink "$path")
+            case "$target" in
+                /*) path=$target ;;
+                *) path=$dir/$target ;;
+            esac
+        done
+        case "$path" in
+            "$root"/*)
+                git_path -C "$root" ls-files --error-unmatch -- "${path#"$root"/}" >/dev/null 2>&1 ||
+                    why="it links to a file that Git does not track" ;;
+            *) why="it links to a file outside the repository" ;;
+        esac
+    fi
+    if [ -z "$why" ]; then
+        text=$(cat "$path")
+        if [[ "${path##*/}" =~ $SECRET_NAME && ! "${path##*/}" =~ $EXAMPLE_NAME ]]; then
+            why="${path##*/} is named like a secret file"
+        elif grep -qE -e "$TOKEN_PATTERN" <<<"$text"; then
+            why="a line looks like a secret"
+        fi
+    fi
+    if [ -n "$why" ]; then
+        printf '%s\n' "[... content omitted: $why]"
+    else
+        printf '%s\n' "$text"
+    fi
+}
+
 cmd_branch_context() {
     local base=""
     while [ $# -gt 0 ]; do
@@ -1324,7 +1386,7 @@ cmd_branch_context() {
     done
     if [ -n "$template" ]; then
         printf '\n%s\n' "Pull request template ($template):"
-        cat "$root/$template"
+        print_template "$template"
     fi
 
     printf '\n'
