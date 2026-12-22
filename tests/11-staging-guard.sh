@@ -165,7 +165,7 @@ run "$private" commit-context
 assert_contains "commit-context still warns about the secret" "$OUT" "secret-file: .env"
 assert_not_contains "commit-context leaves its content out" "$OUT" "hunter2"
 assert_not_contains "also under a quoted name" "$OUT" "hunter3"
-assert_contains "commit-context says so" "$OUT" "content omitted: this file looks like a secret"
+assert_contains "commit-context says so" "$OUT" "content omitted: .env is named like a secret file"
 assert_contains "commit-context keeps the other files" "$OUT" "+plain content"
 run_env "$private" GIT_PILOT_AI_CMD='if grep -q hunter; then echo "fix: leaked"; else echo "fix: safe"; fi' fix --ai --allow-flagged --dry-run
 assert_eq "quick --ai --allow-flagged does not send it either" "$OUT" "fix: safe"
@@ -175,3 +175,84 @@ printf -- '-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nabc\n' > "$pgp/export.asc"
 git -C "$pgp" add export.asc
 run "$pgp" commit -m "docs: key"
 assert_eq "an exported PGP private key is refused (exit 5)" "$RC" "5"
+
+section "secrets being removed are not printed either"
+
+# A secret that a commit removes is often still valid, and its old value is in
+# the diff. Leaving it out is not a warning: the commit is what should happen.
+gone=$(new_repo secret-gone)
+ghp="ghp""_${alnum:0:36}"
+mkdir -p "$gone/my dir"
+printf 'API_KEY=%s\n' "old-env-value" > "$gone/.env"
+printf 'token = "%s"\nname = "app"\n' "$ghp" > "$gone/conf.py"
+printf '%s\n' "a = 1" "token = \"$ghp\"" "b = 2" > "$gone/context.py"
+printf '%s\n' "l1" "l2" "l3" "l4" "PASS=old-prod-value" "l6" > "$gone/.env.prod"
+printf 'key = "%s"\n' "$ghp" > "$gone/my dir/old conf.txt"
+printf '%s\n' "plain old" > "$gone/plain.txt"
+git -C "$gone" add -A
+git -C "$gone" commit -q -m "chore: secrets" --no-verify
+git -C "$gone" branch -M main
+git -C "$gone" switch -q -c cleanup
+git -C "$gone" rm -q .env
+printf 'token = os.environ["TOKEN"]\nname = "app"\n' > "$gone/conf.py"
+printf '%s\n' "a = 1" "token = \"$ghp\"" "b = 3" > "$gone/context.py"
+git -C "$gone" mv .env.prod settings.txt
+printf '%s\n' "l1" "l2" "l3" "l4" "PASS=" "l6" > "$gone/settings.txt"
+printf '%s\n' "key = none" > "$gone/my dir/old conf.txt"
+printf '%s\n' "plain new" > "$gone/plain.txt"
+git -C "$gone" add -A
+git -C "$gone" config diff.renames false
+for context in commit-context branch-context; do
+    if [ "$context" = branch-context ]; then
+        git -C "$gone" commit -q -m "fix: remove secrets" --no-verify
+        git -C "$gone" config diff.noprefix true
+    fi
+    run "$gone" "$context"
+    assert_eq "$context succeeds" "$RC" "0"
+    assert_not_contains "$context leaves out a deleted secret file" "$OUT" "old-env-value"
+    assert_not_contains "$context leaves out a file renamed from a secret name" "$OUT" "old-prod-value"
+    assert_not_contains "$context leaves out a removed or unchanged token" "$OUT" "$ghp"
+    assert_contains "$context says why for a secret file" "$OUT" "[... content omitted: .env is named like a secret file]"
+    assert_contains "$context says why for a rename" "$OUT" "[... content omitted: .env.prod is named like a secret file]"
+    assert_contains "$context says why for a removed token" "$OUT" "[... content omitted: a removed line looks like a secret]"
+    assert_contains "$context says why for a context line" "$OUT" "[... content omitted: an unchanged line looks like a secret]"
+    assert_contains "$context still names the file with a space" "$OUT" "diff --git a/my dir/old conf.txt b/my dir/old conf.txt"
+    assert_eq "$context leaves out those five files only" "$(printf '%s\n' "$OUT" | grep -c 'content omitted')" "5"
+    assert_contains "$context keeps the other files" "$OUT" "+plain new"
+    assert_not_contains "$context does not warn about a removed secret" "$OUT$ERR" "Warnings"
+    if [ "$context" = commit-context ]; then
+        run_env "$gone" GIT_PILOT_AI_CMD='if grep -qE "old-|ghp""_"; then echo "fix: leaked"; else echo "fix: safe"; fi' fix --ai --dry-run
+        assert_eq "--ai does not send a removed secret, nor ask for --allow-flagged" "$OUT" "fix: safe"
+        run "$gone" commit -m "fix: remove secrets" --dry-run
+        assert_eq "commit accepts the removal of secrets" "$RC" "0"
+    fi
+done
+
+# Rewritten too much for Git to call it a rename: its lines still give it away.
+split=$(new_repo secret-split)
+printf '%s\n' "DB_PASSWORD=old-split-value" > "$split/.env"
+git -C "$split" add -A
+git -C "$split" commit -q -m "chore: env" --no-verify
+git -C "$split" rm -q .env
+{ awk 'BEGIN { for (i = 0; i < 30; i++) print "setting number " i }'; printf '%s\n' "DB_PASSWORD=old-split-value"; } > "$split/settings.txt"
+printf '%s\n' "plain new" > "$split/plain.txt"
+git -C "$split" add -A
+run "$split" commit-context
+assert_not_contains "a secret moved out of a secret file is left out" "$OUT" "old-split-value"
+assert_contains "and the other files stay" "$OUT" "+plain new"
+
+if command -v gitleaks >/dev/null 2>&1; then
+    shpat="shpat""_$hex"
+    leaks=$(new_repo secret-gone-gitleaks)
+    printf 'shopify = "%s"\n' "$shpat" > "$leaks/shop conf.txt"
+    printf '%s\n' "plain old" > "$leaks/plain.txt"
+    git -C "$leaks" add -A
+    git -C "$leaks" commit -q -m "chore: shop" --no-verify
+    printf 'shopify = none\n' > "$leaks/shop conf.txt"
+    printf '%s\n' "plain new" > "$leaks/plain.txt"
+    git -C "$leaks" add -A
+    run_env "$leaks" GIT_PILOT_GITLEAKS=1 commit-context
+    assert_not_contains "what gitleaks knows is left out when removed too" "$OUT" "$shpat"
+    assert_contains "with the reason" "$OUT" "[... content omitted: a removed line looks like a secret]"
+    assert_contains "and the other files stay" "$OUT" "+plain new"
+fi

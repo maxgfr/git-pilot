@@ -45,8 +45,12 @@ ahead, `5` staged files flagged as secrets or large files.
    - Output: branch, staged files, `Warnings` (flagged files, if any),
      `Conventions` (tooling, Conventional Commits and emoji usage, types and
      scopes used), recent commit subjects, and the staged diff (large diffs are
-     truncated; read the files if you need more). The content of files that
-     look like secrets is left out: do not read them.
+     truncated; read the files if you need more).
+   - `[... content omitted: <why>]` replaces the content of a file whose diff
+     holds what looks like a secret, removed and unchanged lines included: do
+     not read it by other means. On its own, without `Warnings`, it does not
+     call for a confirmation: commit as usual, then remind the user that a
+     removed secret stays in the history and should be revoked.
    - If `Warnings` is present, stop and show it to the user: suggest
      unstaging (`git restore --staged <file>`) and adding the file to
      `.gitignore`, or proceed with `commit --allow-flagged` only if they
@@ -106,7 +110,7 @@ unrelated work:
 1. `scripts/git-pilot.sh branch-context` (add `--base <ref>` when the target
    branch is not `origin/HEAD`, `main` or `master`). Output: branch, base,
    commits with bodies, the repository's pull request template if any,
-   `Conventions`, diff stat and diff.
+   `Conventions`, diff stat and diff (secrets left out, as in **Commit**).
 2. Write:
    - A title: if the repository squash-merges with Conventional Commits or
      semantic-release, make it a valid Conventional Commit subject (it becomes

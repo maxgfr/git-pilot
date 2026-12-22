@@ -766,7 +766,33 @@ resolve_path() {
 #  Staging guard and conventions
 # ==============================================================================
 
+# File names that hold secrets, and those that only show what one looks like.
+SECRET_NAME='^(\.env(\..*)?|.*\.(pem|key|p12|pfx|keystore|jks)|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.pgpass|\.htpasswd)$'
+EXAMPLE_NAME='^\.env\.(example|sample|template|dist)$'
+
+# A heuristic for well-known token formats, not a secret scanner. Short prefixes
+# must start a word: "sk-" also ends ordinary ones (mask-, risk-, task-).
+token_patterns=(
+    '(^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}'                                  # AWS access key id
+    '-----BEGIN ([A-Z]+ )?PRIVATE KEY( BLOCK)?-----'                    # PEM or PGP private key
+    'gh[pousr]_[A-Za-z0-9]{36}'                                         # GitHub token
+    'github_pat_[A-Za-z0-9_]{22}'                                       # GitHub fine-grained token
+    'glpat-[A-Za-z0-9_-]{20}'                                           # GitLab personal access token
+    'xox[abprs]-[A-Za-z0-9-]{10}'                                       # Slack token
+    'hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]{20}'  # Slack webhook
+    '(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{32}'                            # OpenAI, Anthropic and similar
+    '(^|[^A-Za-z0-9_])[sr]k_live_[A-Za-z0-9]{24}'                       # Stripe live key
+    'AIza[0-9A-Za-z_-]{35}'                                             # Google API key
+    '(^|[^A-Za-z0-9_])npm_[A-Za-z0-9]{36}'                              # npm token
+    'pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50}'                             # PyPI token
+    '(^|[^A-Za-z0-9_])hf_[A-Za-z0-9]{34}'                               # Hugging Face token
+    '(^|[^A-Za-z0-9_])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'         # SendGrid key
+    '(^|[^A-Za-z0-9_])do[pors]_v1_[a-f0-9]{64}'                         # DigitalOcean token
+)
+TOKEN_PATTERN=$(IFS='|'; printf '%s' "${token_patterns[*]}")
+
 # Print one line per staged file that looks like a secret or is too large.
+# Only what a commit adds: removing a secret is never a reason to stop it.
 staged_findings_all() {
     local max_size="$MAX_FILE_SIZE"
     local paths=() blobs=() sizes=() meta file size i raw
@@ -794,11 +820,9 @@ staged_findings_all() {
 
         for i in "${!paths[@]}"; do
             file=${paths[$i]}
-            case "${file##*/}" in
-                .env.example|.env.sample|.env.template|.env.dist) ;;
-                .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.keystore|*.jks|id_rsa|id_dsa|id_ecdsa|id_ed25519|.netrc|.pgpass|.htpasswd)
-                    printf '%s\n' "secret-file: $(quote_path "$file")" ;;
-            esac
+            if [[ "${file##*/}" =~ $SECRET_NAME && ! "${file##*/}" =~ $EXAMPLE_NAME ]]; then
+                printf '%s\n' "secret-file: $(quote_path "$file")"
+            fi
             # Not a number: an object git does not have, such as a submodule commit.
             size=${sizes[$i]:-0}
             case "$size" in *[!0-9]*) size=0 ;; esac
@@ -809,27 +833,6 @@ staged_findings_all() {
     fi
 
     # Token-like strings in added lines: "path<TAB>line", match with grep -E, report unique paths.
-    # A heuristic for well-known formats, not a secret scanner. Short prefixes
-    # must start a word: "sk-" also ends ordinary ones (mask-, risk-, task-).
-    local token_patterns=(
-        '(^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}'                                  # AWS access key id
-        '-----BEGIN ([A-Z]+ )?PRIVATE KEY( BLOCK)?-----'                    # PEM or PGP private key
-        'gh[pousr]_[A-Za-z0-9]{36}'                                         # GitHub token
-        'github_pat_[A-Za-z0-9_]{22}'                                       # GitHub fine-grained token
-        'glpat-[A-Za-z0-9_-]{20}'                                           # GitLab personal access token
-        'xox[abprs]-[A-Za-z0-9-]{10}'                                       # Slack token
-        'hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]{20}'  # Slack webhook
-        '(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{32}'                            # OpenAI, Anthropic and similar
-        '(^|[^A-Za-z0-9_])[sr]k_live_[A-Za-z0-9]{24}'                       # Stripe live key
-        'AIza[0-9A-Za-z_-]{35}'                                             # Google API key
-        '(^|[^A-Za-z0-9_])npm_[A-Za-z0-9]{36}'                              # npm token
-        'pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50}'                             # PyPI token
-        '(^|[^A-Za-z0-9_])hf_[A-Za-z0-9]{34}'                               # Hugging Face token
-        '(^|[^A-Za-z0-9_])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'         # SendGrid key
-        '(^|[^A-Za-z0-9_])do[pors]_v1_[a-f0-9]{64}'                         # DigitalOcean token
-    )
-    local token_pattern
-    token_pattern=$(IFS='|'; printf '%s' "${token_patterns[*]}")
     # File headers only count outside hunks (an added "++ x" line reads "+++ x").
     # Streamed: with pipefail, a failing git diff still fails the pipeline.
     # Without NUL bytes, which would make GNU grep print nothing at all.
@@ -839,7 +842,7 @@ staged_findings_all() {
              /^@@ / { in_hunk = 1; next }
              !in_hunk && /^\+\+\+ / { file = header_path($0); next }
              in_hunk && /^\+/ { print file "\t" substr($0, 2) }' |
-        { grep -E -e "$token_pattern" || true; } |
+        { grep -E -e "$TOKEN_PATTERN" || true; } |
         cut -f1 | awk '{ print "secret-content: " $0 }' || return 1
 
     gitleaks_findings
@@ -851,27 +854,100 @@ staged_findings() {
     staged_findings_all | awk '!seen[$0]++'
 }
 
-# Usage: omit_secret_diffs <findings>
-# Filter a diff on stdin, leaving out the content of the files that look like
-# secrets: the output is meant for a model, often a remote one.
+# awk function: on the header lines of a file diff, sets "named" to the old or
+# new path of the file when it is named like a secret one.
+# shellcheck disable=SC2016  # $0 is awk's
+AWK_SECRET_NAME="$AWK_HEADER_PATH
+BEGIN { secret_name = \"${SECRET_NAME//\\/\\\\}\"; example_name = \"${EXAMPLE_NAME//\\/\\\\}\" }"'
+function check_names(   path, base) {
+    if (/^(---|\+\+\+) /) { path = $0; sub(/^--- "a\//, "--- \"b/", path); path = header_path(path) }
+    else if (/^rename from /) path = substr($0, 13)
+    else return
+    base = path; sub(/"$/, "", base); sub(/^.*[\/"]/, "", base)
+    if (base ~ secret_name && base !~ example_name) named = path
+}'
+
+# Usage: omit_secret_diffs <diff> [findings]
+# Print the diff without the content of the files that hold a secret: it is
+# meant for a model, often a remote one. Unlike the staging guard, every line
+# counts, removed and unchanged ones too, and so does the old name of a file: a
+# secret that a commit removes is often still valid. The reason is given in
+# place of the content; the file's headers stay.
 omit_secret_diffs() {
-    GIT_PILOT_FINDINGS="$1" awk "$AWK_HEADER_PATH"'
-        function flush_file(   i) {
-            if (secret) {
-                print held[1]
-                print "[... content omitted: this file looks like a secret, see Warnings]"
-            } else for (i = 1; i <= count; i++) print held[i]
-            count = 0; secret = 0; in_hunk = 0
+    local diff="$1" findings="${2:-}" lines
+    # The numbers of the diff's lines that hold a secret: first the tokens.
+    lines=$(
+        printf '%s\n' "$diff" |
+            awk '/^diff --git / { in_hunk = 0 }
+                 /^@@ / { in_hunk = 1 }
+                 in_hunk { print NR "\t" $0 }' |
+            { grep -E -e "$TOKEN_PATTERN" || true; } | cut -f1 || exit 1
+        # Lines of a secret file that show up in another one: a rename that
+        # changed too much for Git to see it. Short lines say nothing.
+        printf '%s\n' "$diff" | awk "$AWK_SECRET_NAME"'
+            /^diff --git / { in_hunk = 0; named = "" }
+            /^@@ / { in_hunk = 1; next }
+            !in_hunk { check_names(); next }
+            length($0) < 9 { next }
+            named != "" { known[substr($0, 2)] = 1; next }
+            { number[++count] = NR; text[count] = substr($0, 2) }
+            END { for (i = 1; i <= count; i++) if (text[i] in known) print number[i] }' || exit 1
+        gitleaks_diff_lines "$diff"
+    ) || return 1
+    # One stream: the flagged paths and lines, an empty line, then the diff.
+    {
+        printf '%s\n' "$findings" | sed -n 's/^secret-content: /path /p'
+        [ -z "$lines" ] || printf '%s\n' "$lines" | sed 's/^/line /'
+        printf '\n%s\n' "$diff"
+    } | awk "$AWK_SECRET_NAME"'
+        function flush_file(   i, why) {
+            if (named != "") why = named " is named like a secret file"
+            else if (added) why = "an added line looks like a secret"
+            else if (removed) why = "a removed line looks like a secret"
+            else if (unchanged) why = "an unchanged line looks like a secret"
+            for (i = 1; i <= count && !(why != "" && held[i] ~ /^@@ /); i++) print held[i]
+            if (i <= count) print "[... content omitted: " why "]"
+            count = 0; in_hunk = 0; named = ""; added = removed = unchanged = 0
         }
-        BEGIN {
-            n = split(ENVIRON["GIT_PILOT_FINDINGS"], line, "\n")
-            for (i = 1; i <= n; i++) if (sub(/^secret-(file|content): /, "", line[i])) flagged[line[i]] = 1
-        }
+        !in_diff && $0 == "" { in_diff = NR; next }
+        !in_diff { if (/^path /) flagged[substr($0, 6)] = 1; else secret[substr($0, 6) + 0] = 1; next }
         /^diff --git / { flush_file() }
         /^@@ / { in_hunk = 1 }
-        !in_hunk && /^\+\+\+ / && (header_path($0) in flagged) { secret = 1 }
+        !in_hunk { check_names() }
+        !in_hunk && /^\+\+\+ / { path = header_path($0); if (path in flagged) added = 1 }
+        (NR - in_diff) in secret { if (/^\+/) added = 1; else if (/^-/) removed = 1; else unchanged = 1 }
         { held[++count] = $0 }
         END { flush_file() }'
+}
+
+# Usage: gitleaks_diff_lines <diff>
+# The numbers of the lines of the diff where gitleaks sees a secret, when it is
+# in use (see gitleaks_findings) and can read its input (since 8.19).
+gitleaks_diff_lines() {
+    [ "${GIT_PILOT_GITLEAKS:-1}" != 0 ] || return 0
+    command -v gitleaks >/dev/null 2>&1 || return 0
+    gitleaks stdin --help >/dev/null 2>&1 || return 0
+
+    local report input
+    report=$(mktemp)
+    input=$(mktemp)
+    printf '%s\n' "$1" > "$input"
+    if run_with_timeout "$GITLEAKS_TIMEOUT" run_from_file "$input" gitleaks stdin --no-banner --redact \
+            --log-level error --exit-code 0 --report-format json --report-path "$report" >/dev/null 2>&1; then
+        sed -n 's/^[[:space:]]*"StartLine":[[:space:]]*\([0-9][0-9]*\),\{0,1\}$/\1/p' "$report"
+    else
+        log_warn "gitleaks did not read the diff; only the built-in secret patterns decided what is left out of it."
+    fi
+    rm -f "$report" "$input"
+}
+
+# Usage: run_from_file <file> <command>...
+# Replace the current (sub)shell with the command, reading the file: a command
+# started in the background would otherwise read nothing.
+run_from_file() {
+    local input="$1"
+    shift
+    exec "$@" < "$input"
 }
 
 # "secret-content: <path>" for each staged file that gitleaks flags, when it is
@@ -1065,8 +1141,10 @@ cmd_commit_context() {
     # The diff shown to the agent keeps textconv (a readable view of binary
     # formats), but a failing filter must not end the command with git's code.
     local diff
-    diff=$(git_plain diff --cached --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/) ||
-        diff=$(scan_diff --cached) ||
+    # Renames are always detected: a secret file renamed to an ordinary name
+    # would otherwise look like a new file (see omit_secret_diffs).
+    diff=$(git_plain diff --cached -M --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/) ||
+        diff=$(scan_diff --cached -M) ||
         die "git diff --cached failed (see git's message above)."
     # A merge resolved entirely to our side stages nothing, yet still needs its commit.
     local merging=false
@@ -1085,8 +1163,8 @@ cmd_commit_context() {
         printf '\n%s\n' "Warnings (confirm with the user before committing):"
         printf '%s\n' "$findings" | sed 's/^/  /'
         log_warn "Some staged files look like secrets or large files; 'commit' refuses them without --allow-flagged."
-        diff=$(printf '%s\n' "$diff" | omit_secret_diffs "$findings") || die "Could not filter the diff."
     fi
+    [ -z "$diff" ] || diff=$(omit_secret_diffs "$diff" "$findings") || die "Could not filter the diff."
 
     printf '\n'
     detect_conventions
@@ -1254,7 +1332,8 @@ cmd_branch_context() {
 
     local stat diff
     stat=$(git_plain diff --stat "$merge_base" HEAD)
-    diff=$(git_plain diff --no-color --no-ext-diff "$merge_base" HEAD)
+    diff=$(git_plain diff -M --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$merge_base" HEAD)
+    [ -z "$diff" ] || diff=$(omit_secret_diffs "$diff") || die "Could not filter the diff."
     printf '\n%s\n%s\n' "Diff stat:" "$stat"
     printf '\n%s\n' "Diff:"
     truncate_diff "$diff" ""
