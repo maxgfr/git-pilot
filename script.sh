@@ -1800,8 +1800,12 @@ cmd_quick() {
         return
     fi
 
-    local message
+    # The model takes seconds to answer: what is staged meanwhile was not checked.
+    local message checked
+    checked=$(git write-tree) || die "Could not read the staged changes."
     message=$(quick_commit_message "$type" "$ai" "$allow_flagged") || exit $?
+    [ "$(git write-tree)" = "$checked" ] ||
+        die "Nothing committed: the staged changes changed while the message was written. Run the command again."
     create_commit "$message"
     git rev-parse HEAD
     log_success "Committed: ${message%%$'\n'*}"

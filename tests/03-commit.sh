@@ -147,6 +147,17 @@ printf '%s\n' "y" > "$exact/x.txt"
 run_env "$exact" GIT_PILOT_AI_CMD='cat >/dev/null; printf "fix: y\n\n#12\n"' fix --ai --no-push
 assert_eq "quick --ai keeps them too" "$(git -C "$exact" log -1 --format=%B)" $'fix: y\n\n#12'
 
+# Another terminal stages a file while the model answers: it was not checked.
+printf '%s
+' "w" > "$exact/x.txt"
+git -C "$exact" add x.txt
+printf '%s
+' "unseen" > "$exact/late.txt"
+head_before=$(git -C "$exact" rev-parse HEAD)
+run_env "$exact" GIT_PILOT_AI_CMD='cat >/dev/null; git add late.txt; echo "fix: w"' fix --ai --no-push
+assert_eq "quick --ai refuses what was staged meanwhile (exit 1)" "$RC" "1"
+assert_eq "and commits nothing" "$(git -C "$exact" rev-parse HEAD)" "$head_before"
+
 git -C "$exact" checkout -q --detach
 printf '%s\n' "z" > "$exact/x.txt"
 git -C "$exact" add x.txt
