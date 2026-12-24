@@ -85,6 +85,25 @@ run "$bf" commit-context
 assert_eq "commit-context survives a broken textconv" "$RC" "0"
 assert_contains "commit-context still flags the key" "$OUT" "secret-content: k.txt"
 
+# "-diff" keeps a lock file out of the diffs people read, not out of the checks.
+nd=$(new_repo no-diff)
+mkdir "$nd/sub"
+printf '%s\n' "*.lock -diff" "*.png binary" > "$nd/.gitattributes"
+printf '%s\n' "one" > "$nd/sub/a.lock"
+git -C "$nd" add -A
+git -C "$nd" commit -q -m "chore: add lock file"
+printf '%s\n' "<<<<<<< HEAD" "a" "=======" "b" ">>>>>>> other" | tee "$nd/sub/a.lock" > "$nd/a.png"
+git -C "$nd" add -A
+run "$nd/sub" conflicts
+assert_eq "conflicts sees the markers of a file without diff, not of a binary one" "$OUT" "sub/a.lock"
+run "$nd" commit -m "chore: update lock file" --dry-run
+assert_eq "commit refuses the markers of a file without diff (exit 2)" "$RC" "2"
+printf 'aws_key = "AKIA%s"\n' "ABCDEFGHIJKLMNOP" > "$nd/sub/a.lock"
+git -C "$nd" add -A
+run "$nd/sub" commit -m "chore: update lock file" --dry-run
+assert_eq "commit refuses a key in a file without diff (exit 5)" "$RC" "5"
+assert_contains "and names the file" "$ERR" "secret-content: sub/a.lock"
+
 # A diff that git cannot produce at all (a missing object) stops the checks.
 co=$(new_repo corrupt)
 printf '%s\n' "<<<<<<< HEAD" "a" "=======" "b" ">>>>>>> other" > "$co/z.txt"

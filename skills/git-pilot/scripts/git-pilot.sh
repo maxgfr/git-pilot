@@ -222,6 +222,30 @@ AWK_HEADER_PATH='function header_path(line,   p) {
     return substr(p, 3)
 }'
 
+# scan_diff of the whole repository for the safety checks. A "-diff" attribute (a
+# lock file, generated code) makes Git say "Binary files differ": those files are
+# scanned as text too. One declared "binary" is taken at its word.
+scan_changes() {
+    local list attrs path attr value unset="" hidden=() i rc=0
+    scan_diff "$@" -- || return 1
+    list=$(mktemp) && attrs=$(mktemp) || return 1
+    git_plain diff --name-only --no-renames -z "$@" -- > "$list" &&
+        git_plain -C "$(repo_root)" check-attr -z --stdin diff binary < "$list" > "$attrs" || rc=1
+    while IFS= read -r -d '' path && IFS= read -r -d '' attr && IFS= read -r -d '' value; do
+        case "$attr=$value" in
+            diff=*) unset=$value ;;
+            binary=set) ;;
+            *) [ "$unset" != unset ] || hidden+=(":(top,literal)$path") ;;
+        esac
+    done < "$attrs"
+    rm -f "$list" "$attrs"
+    # In groups: there can be more names than a command line holds.
+    for ((i = 0; i < ${#hidden[@]} && rc == 0; i += 200)); do
+        scan_diff --text "$@" -- "${hidden[@]:i:200}" || rc=1
+    done
+    return "$rc"
+}
+
 rebase_in_progress() {
     local dir
     dir=$(git_dir)
@@ -238,7 +262,7 @@ unmerged_files() {
 # NUL bytes are dropped first: GNU grep would treat the stream as binary and
 # print nothing, and macOS awk cuts a line at its first NUL.
 marker_lines_against() {
-    { scan_diff --cached "$1" -- && scan_diff "$1" --; } | tr -d '\000' | awk "$AWK_HEADER_PATH"'
+    { scan_changes --cached "$1" && scan_changes "$1"; } | tr -d '\000' | awk "$AWK_HEADER_PATH"'
              /^diff --git / { in_hunk = 0; next }
              /^@@ / { in_hunk = 1; next }
              !in_hunk && /^\+\+\+ / { file = header_path($0); next }
@@ -836,7 +860,7 @@ staged_findings_all() {
     # File headers only count outside hunks (an added "++ x" line reads "+++ x").
     # Streamed: with pipefail, a failing git diff still fails the pipeline.
     # Without NUL bytes, which would make GNU grep print nothing at all.
-    scan_diff --cached --diff-filter=ACMRT | tr -d '\000' |
+    scan_changes --cached --diff-filter=ACMRT | tr -d '\000' |
         awk "$AWK_HEADER_PATH"'
              /^diff --git / { in_hunk = 0; next }
              /^@@ / { in_hunk = 1; next }
